@@ -23,9 +23,9 @@
 
 defined('MOODLE_INTERNAL') || die();
 
-$plugin->version = 2026111200;
+$plugin->version = 2026120700;
 $plugin->requires = 2022112800; // Moodle 4.1
 $plugin->component = 'enrol_attributes';
-$plugin->release = '2.18 for Moodle 4.1-5.2 (build 2026111200)';
+$plugin->release = '2.19 for Moodle 4.1-5.2 (build 2026120700)';
 $plugin->maturity = MATURITY_STABLE;
 

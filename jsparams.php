@@ -24,6 +24,11 @@
 require_once(dirname(dirname(dirname(__FILE__))) . '/config.php');
 require_once('lib.php');
 
+$courseid = required_param('courseid', PARAM_INT);
+$course = $DB->get_record('course', ['id' => $courseid], '*', MUST_EXIST);
+require_login($course, false, null, false, true);
+require_capability('enrol/attributes:config', context_course::instance($course->id));
+
 header('Content-type: application/javascript');
 
 $customfieldrecords = $DB->get_records('user_info_field');
