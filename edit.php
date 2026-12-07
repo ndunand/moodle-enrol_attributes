@@ -119,7 +119,7 @@ $PAGE->set_heading($course->fullname);
 $PAGE->set_title(get_string('pluginname', 'enrol_attributes'));
 
 $PAGE->requires->jquery();
-$PAGE->requires->js('/enrol/attributes/jsparams.php');
+$PAGE->requires->js(new moodle_url('/enrol/attributes/jsparams.php', ['courseid' => $course->id]));
 $PAGE->requires->js('/enrol/attributes/js/jquery.booleanEditor.js');
 $PAGE->requires->strings_for_js(array('addcondition', 'addgroup', 'deletecondition'), 'enrol_attributes');
 $PAGE->requires->js('/enrol/attributes/js/javascript.js');
