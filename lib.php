@@ -72,8 +72,13 @@ class enrol_attributes_plugin extends enrol_plugin {
             }
             
             // Check if the user still meets the conditions
-            $arraysyntax = self::attrsyntax_toarray($instance->customtext1);
-            $arraysql = self::arraysyntax_tosql($arraysyntax);
+            try {
+                $arraysql = self::arraysyntax_tosql(self::attrsyntax_toarray($instance->customtext1));
+            } catch (moodle_exception $e) {
+                // Never unenrol anybody on the basis of an invalid rule: skip the instance.
+                self::log_invalid_rule($instance->id, $e);
+                continue;
+            }
             
             $select = 'SELECT DISTINCT u.id FROM {user} u';
             $where = ' WHERE u.id = ? AND u.deleted = 0 AND ';
@@ -241,8 +246,13 @@ class enrol_attributes_plugin extends enrol_plugin {
 
             $select = 'SELECT DISTINCT u.id FROM {user} u';
             $where = ' WHERE u.deleted=0 AND ';
-            $arraysyntax = self::attrsyntax_toarray($unenrol_attributes_record->customtext1);
-            $arraysql = self::arraysyntax_tosql($arraysyntax);
+            try {
+                $arraysql = self::arraysyntax_tosql(self::attrsyntax_toarray($unenrol_attributes_record->customtext1));
+            } catch (moodle_exception $e) {
+                // Never unenrol anybody on the basis of an invalid rule: skip the instance.
+                self::log_invalid_rule($unenrol_attributes_record->id, $e);
+                continue;
+            }
             // B1: cache key must depend on the rule SQL only, never on the user id.
             // A user-scoped key would cache per-user result sets which go stale
             // once the profile data changes, leaving users unenrolled/enrolled wrongly.
@@ -313,8 +323,12 @@ class enrol_attributes_plugin extends enrol_plugin {
             if ($event) { // called by an event, i.e. user login
                 $userid = (int)$event->userid;
             }
-            $arraysyntax = self::attrsyntax_toarray($enrol_attributes_record->customtext1);
-            $arraysql = self::arraysyntax_tosql($arraysyntax);
+            try {
+                $arraysql = self::arraysyntax_tosql(self::attrsyntax_toarray($enrol_attributes_record->customtext1));
+            } catch (moodle_exception $e) {
+                self::log_invalid_rule($enrol_attributes_record->id, $e);
+                continue;
+            }
 
             // B1: the cache key must be derived from the rule SQL only, without the
             // per-login user filter. The user-scoped variant cached one user's result
@@ -421,11 +435,31 @@ class enrol_attributes_plugin extends enrol_plugin {
         }
     }
 
+    /**
+     * Reports an enrol instance skipped because its stored rule is invalid.
+     *
+     * From the command line (cron, scheduled and ad hoc tasks such as "Force") the message goes through
+     * mtrace(), so it is kept in the task logs (Site administration > Server > Tasks > Task logs).
+     * Elsewhere (web requests such as a login, unit tests) error_log() is used: mtrace() would echo into
+     * the page, and debugging() would stop the page on sites using a pretty exception handler (Whoops).
+     *
+     * @param int $instanceid
+     * @param moodle_exception $e
+     */
+    protected static function log_invalid_rule($instanceid, moodle_exception $e): void {
+        $message = 'enrol_attributes: instance ' . (int)$instanceid . ' skipped, invalid rule: ' . $e->getMessage();
+        if (CLI_SCRIPT && !PHPUNIT_TEST) {
+            mtrace($message);
+        } else {
+            error_log($message);
+        }
+    }
+
     public static function attrsyntax_toarray($attrsyntax) { // TODO : protected
         global $DB;
 
-        $attrsyntax_object = json_decode($attrsyntax);
-        $rules = $attrsyntax_object->rules;
+        $attrsyntax_object = json_decode($attrsyntax ?? '');
+        $rules = $attrsyntax_object->rules ?? null;
 
         $customuserfields = array();
         foreach ($DB->get_records('user_info_field') as $customfieldrecord) {
@@ -438,19 +472,103 @@ class enrol_attributes_plugin extends enrol_plugin {
         );
     }
 
+    /**
+     * Rule-joining operators accepted in a rule tree (case-insensitive).
+     */
+    public const ALLOWED_COND_OPS = ['and', 'or'];
+
+    /**
+     * Comparison operators accepted in a rule tree (the ones the rule editor offers).
+     */
+    public const ALLOWED_COMP_OPS = ['=', '!=', '<', '>', '<=', '>=', 'contains', 'notcontains', 'listitem'];
+
+    /**
+     * Maximum nesting depth of rule groups.
+     */
+    public const MAX_RULE_DEPTH = 20;
+
+    /**
+     * Validates a rule tree decoded from customtext1.
+     *
+     * The rule JSON comes from a client-editable textarea (or from a course backup), so it must never be
+     * trusted: operators are checked against a fixed allowlist and the structure is checked before any
+     * SQL is built from it.
+     *
+     * @param mixed $rules the 'rules' array of the decoded customtext1
+     * @param array|null $allowedparams if given, the profile field shortnames a rule may use
+     * @param int $depth current nesting depth (internal)
+     * @throws moodle_exception 'invalidrule' when the tree is not valid
+     */
+    public static function validate_rules($rules, ?array $allowedparams = null, int $depth = 0): void {
+        if ($depth > self::MAX_RULE_DEPTH) {
+            throw new moodle_exception('invalidrule', 'enrol_attributes', '', 'too many nested groups');
+        }
+        if (!is_array($rules)) {
+            throw new moodle_exception('invalidrule', 'enrol_attributes', '', 'rules must be a list');
+        }
+        foreach ($rules as $rule) {
+            if (!is_object($rule)) {
+                throw new moodle_exception('invalidrule', 'enrol_attributes', '', 'each rule must be an object');
+            }
+            if (isset($rule->cond_op) && (!is_string($rule->cond_op)
+                    || !in_array(strtolower($rule->cond_op), self::ALLOWED_COND_OPS, true))) {
+                throw new moodle_exception('invalidrule', 'enrol_attributes', '', 'unsupported cond_op');
+            }
+            if (isset($rule->value) && !is_scalar($rule->value)) {
+                throw new moodle_exception('invalidrule', 'enrol_attributes', '', 'value must be a string');
+            }
+            if (isset($rule->value) && $rule->value === 'ANY') {
+                continue;
+            }
+            if (isset($rule->rules)) {
+                self::validate_rules($rule->rules, $allowedparams, $depth + 1);
+                continue;
+            }
+            if (!isset($rule->param) || !is_string($rule->param)) {
+                throw new moodle_exception('invalidrule', 'enrol_attributes', '', 'missing profile field');
+            }
+            if ($allowedparams !== null && !in_array($rule->param, $allowedparams, true)) {
+                throw new moodle_exception('invalidrule', 'enrol_attributes', '', 'profile field not allowed');
+            }
+            if (isset($rule->comp_op) && (!is_string($rule->comp_op)
+                    || !in_array($rule->comp_op, self::ALLOWED_COMP_OPS, true))) {
+                throw new moodle_exception('invalidrule', 'enrol_attributes', '', 'unsupported comp_op');
+            }
+        }
+    }
+
+    /**
+     * Builds the SQL fragments matching a rule tree.
+     *
+     * The tree is validated first; operators are then mapped to fixed SQL fragments, so no string coming
+     * from the rule JSON is ever concatenated into the query. Values are always bound as parameters.
+     *
+     * @param array $arraysyntax as returned by attrsyntax_toarray()
+     * @param int $join_id join counter (internal, used for recursion)
+     * @return array ['select' => string, 'where' => string, 'params' => array]
+     * @throws moodle_exception 'invalidrule' when the rule tree is not valid
+     */
     public static function arraysyntax_tosql($arraysyntax, &$join_id = 0) {
+        self::validate_rules($arraysyntax['rules'] ?? null);
+        return self::build_rules_sql($arraysyntax, $join_id);
+    }
+
+    /**
+     * Recursive part of arraysyntax_tosql(); expects an already validated rule tree.
+     *
+     * @param array $arraysyntax
+     * @param int $join_id
+     * @return array
+     */
+    protected static function build_rules_sql($arraysyntax, &$join_id) {
         global $DB;
+        $comparisonsql = ['=' => '=', '!=' => '<>', '<' => '<', '>' => '>', '<=' => '<=', '>=' => '>='];
         $select = '';
         $where = '1=1';
         $params = array();
         $customuserfields = $arraysyntax['customuserfields'];
         foreach ($arraysyntax['rules'] as $rule) {
-            if (isset($rule->cond_op)) {
-                $where .= ' ' . strtoupper($rule->cond_op) . ' ';
-            }
-            else {
-                $where .= ' AND ';
-            }
+            $where .= (isset($rule->cond_op) && strtolower($rule->cond_op) === 'or') ? ' OR ' : ' AND ';
             // first just check if we have a value 'ANY' to enroll all people :
             if (isset($rule->value) && $rule->value === 'ANY') {
                 $where .= '1=1';
@@ -461,7 +579,7 @@ class enrol_attributes_plugin extends enrol_plugin {
                         'customuserfields' => $customuserfields,
                         'rules'            => $rule->rules
                 );
-                $sub_sql = self::arraysyntax_tosql($sub_arraysyntax, $join_id);
+                $sub_sql = self::build_rules_sql($sub_arraysyntax, $join_id);
                 $select .= ' ' . $sub_sql['select'] . ' ';
                 $where .= ' ( ' . $sub_sql['where'] . ' ) ';
                 $params = array_merge($params, $sub_sql['params']);
@@ -469,39 +587,39 @@ class enrol_attributes_plugin extends enrol_plugin {
                 // custom user field actually exists
                 $join_id++;
                 $data = 'd' . $join_id . '.data';
-                $select .= ' INNER JOIN {user_info_data} d' . $join_id . ' ON d' . $join_id . '.userid = u.id AND d' . $join_id . '.fieldid = ' . $customkey;
+                $select .= ' INNER JOIN {user_info_data} d' . $join_id . ' ON d' . $join_id . '.userid = u.id AND d' .
+                        $join_id . '.fieldid = ' . (int)$customkey;
+                $value = (string)($rule->value ?? '');
+                $comp_op = $rule->comp_op ?? 'listitem';
 
-                if (isset($rule->comp_op) && $rule->comp_op === 'contains') {
+                if ($comp_op === 'contains') {
                     $where .= ' (' . $DB->sql_like($DB->sql_compare_text($data), '?') . ')';
-                    $params[] = '%' . $rule->value . '%';
-                } else if (isset($rule->comp_op) && $rule->comp_op === 'notcontains') {
+                    $params[] = '%' . $value . '%';
+                } else if ($comp_op === 'notcontains') {
                     $where .= ' (' . $DB->sql_compare_text($data) . ' NOT LIKE ' . $DB->sql_compare_text('?') . ')';
-                    $params[] = '%' . $rule->value . '%';
-                } else if (isset($rule->comp_op) && $rule->comp_op !== 'listitem') {
-                        $where .= ' (' . $DB->sql_compare_text($data) . ' ' . strtoupper($rule->comp_op) . ' ' . $DB->sql_compare_text('?') . ')';
-                        $params[] = $rule->value;
+                    $params[] = '%' . $value . '%';
+                } else if (isset($comparisonsql[$comp_op])) {
+                    $where .= ' (' . $DB->sql_compare_text($data) . ' ' . $comparisonsql[$comp_op] . ' ' .
+                            $DB->sql_compare_text('?') . ')';
+                    $params[] = $value;
                 } else {
-                    $where .= ' (' . $DB->sql_compare_text($data) . ' = ' . $DB->sql_compare_text(
-                            '?'
-                        ) . ' OR ' . $DB->sql_like(
-                            $DB->sql_compare_text($data),
-                            '?'
-                        ) . ' OR ' . $DB->sql_like(
-                            $DB->sql_compare_text($data),
-                            '?'
-                        ) . ' OR ' . $DB->sql_like(
-                            $DB->sql_compare_text($data),
-                            '?')
-                        . ')';
-
+                    // listitem.
+                    $where .= ' (' . $DB->sql_compare_text($data) . ' = ' . $DB->sql_compare_text('?') .
+                            ' OR ' . $DB->sql_like($DB->sql_compare_text($data), '?') .
+                            ' OR ' . $DB->sql_like($DB->sql_compare_text($data), '?') .
+                            ' OR ' . $DB->sql_like($DB->sql_compare_text($data), '?') . ')';
                     array_push(
                         $params,
-                        $rule->value,
-                        '%;' . $rule->value,
-                        $rule->value . ';%',
-                        '%;' . $rule->value . ';%'
+                        $value,
+                        '%;' . $value,
+                        $value . ';%',
+                        '%;' . $value . ';%'
                     );
                 }
+            } else {
+                // The profile field does not exist (any more): the condition can never be met.
+                // Appending nothing here used to produce invalid SQL ("... AND  AND ...").
+                $where .= '1=0';
             }
         }
         $where = preg_replace('/^1=1 AND ?/', '', $where);
@@ -599,6 +717,14 @@ class enrol_attributes_plugin extends enrol_plugin {
 
         if (!empty($data->customtext1)) {
             $details = json_decode($data->customtext1);
+            // The backup file may have been crafted: refuse rules the editor could not have produced.
+            try {
+                self::validate_rules($details->rules ?? null);
+            } catch (moodle_exception $e) {
+                $step->log('enrol_attributes: instance ' . $oldid . ' not restored, invalid rule: ' . $e->getMessage(),
+                        backup::LOG_WARNING);
+                return false;
+            }
             if (isset($details->rules)) {
                 // Map the configured group ids to their restored equivalents.
                 $groupids = [];

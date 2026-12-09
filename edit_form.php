@@ -73,6 +73,8 @@ class enrol_attributes_edit_form extends moodleform {
                 'cols' => '60',
                 'rows' => '8'
         ));
+        // Raw JSON written by the rule editor: it is fully checked in validation(), never trusted as is.
+        $mform->setType('customtext1', PARAM_RAW);
         $mform->addHelpButton('customtext1', 'attrsyntax', 'enrol_attributes');
 
         $mform->addElement('html', '<div class="alert alert-warning alert-block fade in" role="alert" data-aria-autofocus="true">' . get_string('listitem_description', 'enrol_attributes') . '</div>');
@@ -94,6 +96,41 @@ class enrol_attributes_edit_form extends moodleform {
         $this->add_action_buttons(true, ($instance->id ? null : get_string('addinstance', 'enrol')));
 
         $this->set_data($instance);
+    }
+
+    /**
+     * Server-side validation of the rule JSON.
+     *
+     * The rule editor is client-side only: a forged request can submit any JSON, so the operators,
+     * structure and profile fields are checked here before anything is stored.
+     *
+     * @param array $data
+     * @param array $files
+     * @return array
+     */
+    function validation($data, $files) {
+        global $DB;
+        $errors = parent::validation($data, $files);
+
+        $rules = json_decode($data['customtext1'] ?? '');
+        if (!is_object($rules) || !isset($rules->rules)) {
+            $errors['customtext1'] = get_string('invalidrule', 'enrol_attributes', 'invalid JSON');
+            return $errors;
+        }
+
+        // Only the profile fields enabled in the plugin settings (and that still exist) may be used,
+        // exactly like the list the editor offers (see jsparams.php).
+        $configured = explode(',', get_config('enrol_attributes', 'profilefields') ?: '');
+        $existing = $DB->get_fieldset_select('user_info_field', 'shortname', '1=1');
+        $allowedparams = array_values(array_intersect($configured, $existing));
+
+        try {
+            enrol_attributes_plugin::validate_rules($rules->rules, $allowedparams);
+        } catch (moodle_exception $e) {
+            $errors['customtext1'] = $e->getMessage();
+        }
+
+        return $errors;
     }
 
     function add_action_buttons($cancel = true, $submitlabel = null) {

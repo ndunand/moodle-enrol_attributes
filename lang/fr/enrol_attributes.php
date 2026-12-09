@@ -22,3 +22,4 @@ $string['ajax-okforced-background'] = 'OK, inscription forcée en arrière-plan'
 $string['privacy:metadata:core_user'] = 'Lorsque des correspondances d\'attributs Shibboleth sont configurées, le plugin copie les attributs reçus du fournisseur d\'identité lors de la connexion dans les champs de profil personnalisés de l\'utilisateur.';
 $string['privacy:metadata:core_enrol'] = 'Le plugin inscrit et désinscrit automatiquement les utilisateurs aux cours en fonction des valeurs de leurs champs de profil.';
 $string['privacy:metadata:core_group'] = 'Le plugin peut automatiquement ajouter les utilisateurs inscrits à des groupes de cours, et les en retirer.';
+$string['invalidrule'] = 'Règle d\'inscription invalide : {$a}';

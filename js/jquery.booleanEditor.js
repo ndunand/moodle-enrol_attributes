@@ -113,12 +113,17 @@
     }
 
 
+    // Escapes text before it is concatenated into the HTML expression (values come from stored rules).
+    function escapeHtml(text) {
+        return $('<div></div>').text(text == null ? '' : String(text)).html();
+    }
+
     function getBooleanExpression(editor) {
         var expression = "";
         $("ul:first > li", editor).each(function () {
             r = $(this);
             var c_op = $("select[name='cond-operator']", r).val();
-            if (c_op != undefined) c_op = '<span class="cond-op"> ' + c_op + ' </span>';
+            if (c_op != undefined) c_op = '<span class="cond-op"> ' + escapeHtml(c_op) + ' </span>';
 
             if (r.hasClass('group')) {
                 expression += c_op + '<span class="group-op group-group">(</span>' + getBooleanExpression(this) + '<span class="group-op group-group">)</span>';
@@ -126,9 +131,9 @@
                 expression += [
                     c_op,
                     '<span class="group-op group-cond">(</span>',
-                    '<span class="comp-param">' + $("select[name='comparison-param'] option:selected", r).text() + '</span>',
-                    '<span class="comp-op"> ' + $("select[name='comparison-operator']", r).val() + ' </span>',
-                    '<span class="comp-val">' + '\'' + $("input[name='value']", r).val() + '\'' + '</span>',
+                    '<span class="comp-param">' + escapeHtml($("select[name='comparison-param'] option:selected", r).text()) + '</span>',
+                    '<span class="comp-op"> ' + escapeHtml($("select[name='comparison-operator']", r).val()) + ' </span>',
+                    '<span class="comp-val">' + '\'' + escapeHtml($("input[name='value']", r).val()) + '\'' + '</span>',
                     '<span class="group-op group-cond">)</span>'
                 ].join("");
             }
@@ -219,7 +224,8 @@
                    selected_value: config.comp_op || 'listitem'
 
                }).addClass("comp-op"))
-                .append($('<input type="text" name="value" value="' + config.value + '"/>')
+                // Built with .val() so that a stored value can never be interpreted as HTML (stored XSS).
+                .append($('<input type="text" name="value"/>').val(config.value)
                     .change(function () {
                         changed(this)
                     })
