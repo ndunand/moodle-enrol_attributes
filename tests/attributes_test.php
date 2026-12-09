@@ -591,4 +591,179 @@ class attributes_test extends advanced_testcase
             'purge_task::execute() must unenrol all members of the instance.');
         self::assertFalse(is_enrolled(context_course::instance($this->course->id), $this->user));
     }
+
+    /**
+     * Runs a rule against the setUp() user (profile field value 'test').
+     *
+     * @param string $json customtext1 content
+     * @return bool whether the user matches the rule
+     */
+    private function rule_matches_user(string $json): bool {
+        global $DB;
+        $arraysql = enrol_attributes_plugin::arraysyntax_tosql(enrol_attributes_plugin::attrsyntax_toarray($json));
+        return $DB->record_exists_sql('SELECT 1 FROM {user} u ' . $arraysql['select'] . ' WHERE u.id = ? AND ' .
+                $arraysql['where'], array_merge([$this->user->id], $arraysql['params']));
+    }
+
+    /**
+     * Every operator offered by the rule editor must still produce working SQL.
+     *
+     * @return array
+     */
+    public static function allowed_operator_provider(): array {
+        return [
+            'equals match'        => ['=', 'test', true],
+            'equals no match'     => ['=', 'other', false],
+            'not equals'          => ['!=', 'test', false],
+            'lower than'          => ['<', 'u', true],
+            'greater than'        => ['>', 'u', false],
+            'lower or equal'      => ['<=', 'test', true],
+            'greater or equal'    => ['>=', 'test', true],
+            'contains'            => ['contains', 'es', true],
+            'not contains'        => ['notcontains', 'es', false],
+            'not contains other'  => ['notcontains', 'zz', true],
+            'listitem'            => ['listitem', 'test', true],
+            // Values are not LIKE-escaped: % and _ keep acting as wildcards (historical behaviour).
+            'contains wildcard'   => ['contains', '%', true],
+            'listitem wildcard'   => ['listitem', '%', false],
+            'contains underscore' => ['contains', 't_st', true],
+        ];
+    }
+
+    /**
+     * @dataProvider allowed_operator_provider
+     * @param string $compop
+     * @param string $value
+     * @param bool $expected
+     */
+    #[\PHPUnit\Framework\Attributes\DataProvider('allowed_operator_provider')]
+    public function testAllowedOperatorsProduceWorkingSql(string $compop, string $value, bool $expected) {
+        $this->resetAfterTest();
+        $json = json_encode(['rules' => [['param' => 'testprofilefield', 'comp_op' => $compop, 'value' => $value]]]);
+        $this->assertSame($expected, $this->rule_matches_user($json));
+    }
+
+    /**
+     * Malicious operators must be rejected before any SQL is built.
+     *
+     * @return array
+     */
+    public static function injected_rule_provider(): array {
+        return [
+            'comp_op (advisory PoC)' => ['{"rules":[{"param":"testprofilefield","comp_op":"OR 1=1 OR 1=1 OR","value":"x"}]}'],
+            'comp_op subquery'       => ['{"rules":[{"param":"testprofilefield","comp_op":"= \'\' OR EXISTS(SELECT 1 FROM {user}) OR \'\' =","value":"x"}]}'],
+            'comp_op not a string'   => ['{"rules":[{"param":"testprofilefield","comp_op":["="],"value":"x"}]}'],
+            'cond_op'                => ['{"rules":[{"param":"testprofilefield","value":"x"},{"cond_op":"OR 1=1 OR","param":"testprofilefield","value":"x"}]}'],
+            'nested cond_op'         => ['{"rules":[{"rules":[{"param":"testprofilefield","value":"x"},{"cond_op":"or 1=1 --","param":"testprofilefield","value":"x"}]}]}'],
+            'nested comp_op'         => ['{"rules":[{"rules":[{"param":"testprofilefield","comp_op":"<> \'\' OR 1=1 OR","value":"x"}]}]}'],
+            'value not scalar'       => ['{"rules":[{"param":"testprofilefield","value":{"a":1}}]}'],
+            'missing param'          => ['{"rules":[{"comp_op":"=","value":"x"}]}'],
+            'no rules'               => ['{"groups":[]}'],
+            'not json'               => ['not json'],
+        ];
+    }
+
+    /**
+     * @dataProvider injected_rule_provider
+     * @param string $json
+     */
+    #[\PHPUnit\Framework\Attributes\DataProvider('injected_rule_provider')]
+    public function testInjectedRulesAreRejected(string $json) {
+        $this->resetAfterTest();
+        $this->expectException(moodle_exception::class);
+        enrol_attributes_plugin::arraysyntax_tosql(enrol_attributes_plugin::attrsyntax_toarray($json));
+    }
+
+    /**
+     * Valid nested groups with AND/OR (any case) keep working.
+     */
+    public function testNestedGroupsWithOr() {
+        $this->resetAfterTest();
+        $this->assertTrue($this->rule_matches_user('{"rules":[{"param":"testprofilefield","value":"nope"},' .
+                '{"cond_op":"OR","rules":[{"param":"testprofilefield","comp_op":"contains","value":"te"},' .
+                '{"cond_op":"and","param":"testprofilefield","comp_op":"!=","value":"other"}]}]}'));
+        $this->assertFalse($this->rule_matches_user('{"rules":[{"param":"testprofilefield","value":"test"},' .
+                '{"cond_op":"and","param":"testprofilefield","value":"other"}]}'));
+    }
+
+    /**
+     * A rule on a profile field that no longer exists must give valid SQL matching nobody,
+     * wherever it is in the tree (it used to produce "... AND  AND ...").
+     */
+    public function testUnknownProfileFieldDoesNotBreakSql() {
+        $this->resetAfterTest();
+        $this->assertFalse($this->rule_matches_user('{"rules":[{"param":"testprofilefield","value":"test"},' .
+                '{"cond_op":"and","param":"deletedfield","value":"x"},{"cond_op":"and","param":"testprofilefield","value":"test"}]}'));
+        $this->assertTrue($this->rule_matches_user('{"rules":[{"param":"deletedfield","value":"x"},' .
+                '{"cond_op":"or","param":"testprofilefield","value":"test"}]}'));
+    }
+
+    /**
+     * Advisory PoC: a forged comp_op must not enrol a user who does not match the visible rule.
+     */
+    public function testInjectedRuleDoesNotEnrolNonMatchingUser() {
+        global $DB;
+        $this->resetAfterTest();
+
+        $userb = self::getDataGenerator()->create_user();
+        $DB->insert_record('user_info_data', (object)['userid' => $userb->id, 'fieldid' => $this->field->id, 'data' => 'no']);
+
+        $DB->set_field('enrol', 'customtext1',
+                '{"rules":[{"param":"testprofilefield","comp_op":"OR 1=1 OR 1=1 OR","value":"yes"}],"groups":[]}',
+                ['id' => $this->instance->id]);
+        \cache::make('enrol_attributes', 'dbquerycache')->purge();
+        enrol_attributes_plugin::process_enrolments();
+
+        self::assertFalse(is_enrolled(context_course::instance($this->course->id), $userb));
+    }
+
+    /**
+     * An invalid stored rule must never unenrol anybody: the instance is skipped,
+     * both by the cron path and by the profile update event path.
+     */
+    public function testInvalidRuleSkipsInstanceWithoutUnenrolling() {
+        global $DB;
+        $this->resetAfterTest();
+        $context = context_course::instance($this->course->id);
+        $this->assertTrue(is_enrolled($context, $this->user));
+
+        $DB->set_field('enrol', 'customtext1',
+                '{"rules":[{"param":"testprofilefield","comp_op":"; DROP TABLE x","value":"test"}],"groups":[]}',
+                ['id' => $this->instance->id]);
+        \cache::make('enrol_attributes', 'dbquerycache')->purge();
+
+        enrol_attributes_plugin::process_enrolments();
+        $this->assertTrue(is_enrolled($context, $this->user));
+
+        enrol_attributes_plugin::handle_profile_update(\core\event\user_updated::create_from_userid($this->user->id));
+        $this->assertTrue(is_enrolled($context, $this->user));
+    }
+
+    /**
+     * The configuration form must reject forged rule JSON server-side.
+     */
+    public function testFormValidationRejectsForgedRules() {
+        global $CFG;
+        require_once($CFG->dirroot . '/enrol/attributes/edit_form.php');
+        $this->resetAfterTest();
+        $this->setAdminUser();
+
+        $plugin = enrol_get_plugin('attributes');
+        $form = new enrol_attributes_edit_form(null, [$this->instance, $plugin, context_course::instance($this->course->id),
+                'courseid' => $this->course->id]);
+
+        $valid = '{"rules":[{"param":"testprofilefield","comp_op":"contains","value":"te"}]}';
+        $this->assertArrayNotHasKey('customtext1', $form->validation(['customtext1' => $valid], []));
+
+        $forged = [
+            '{"rules":[{"param":"testprofilefield","comp_op":"OR 1=1 OR","value":"x"}]}',
+            '{"rules":[{"param":"testprofilefield","value":"x"},{"cond_op":"or 1=1","param":"testprofilefield","value":"x"}]}',
+            // Profile field not enabled in the plugin settings.
+            '{"rules":[{"param":"otherfield","comp_op":"=","value":"x"}]}',
+            'not json',
+        ];
+        foreach ($forged as $json) {
+            $this->assertArrayHasKey('customtext1', $form->validation(['customtext1' => $json], []), $json);
+        }
+    }
 }
